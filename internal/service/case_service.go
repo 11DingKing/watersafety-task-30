@@ -195,14 +195,43 @@ func (s *ItemService) Resubmit(ctx context.Context, id, actor string) (*domain.R
 	if err != nil {
 		return nil, fmt.Errorf("get item: %w", err)
 	}
+	reroute := domain.ResubmitRoutingRequired(item.Status)
 	if err := item.TransitionTo(domain.StatusRegistered); err != nil {
 		return nil, err
 	}
 	if err := item.TransitionTo(domain.StatusAdjudicated); err != nil {
 		return nil, err
 	}
-	if domain.ResubmitRoutingRequired(item.Status) {
-		item.RuleVersion = item.RuleVersion
+	if reroute {
+		now := s.clock.Now()
+		rules, err := s.store.GetActiveRules(ctx, now)
+		if err != nil {
+			return nil, fmt.Errorf("get active rules for resubmit: %w", err)
+		}
+		referral, err := s.adjudicator.Adjudicate(ctx, item, rules)
+		if err != nil {
+			return nil, fmt.Errorf("readjudicate item %s: %w", item.ID, err)
+		}
+		item.LeadDepartment = referral.LeadDepartment
+		item.CoDepartments = referral.CoDepartments
+		item.RuleVersion = referral.RuleVersion
+		item.UpdatedAt = now
+		if err := s.store.WithTx(ctx, func(tx store.Tx) error {
+			if err := tx.MarkAssignmentSuperseded(ctx, item.ID); err != nil {
+				return fmt.Errorf("supersede old referral: %w", err)
+			}
+			if err := tx.SaveAssignment(ctx, referral); err != nil {
+				return fmt.Errorf("save resubmit referral: %w", err)
+			}
+			if err := tx.UpdateItem(ctx, item); err != nil {
+				return fmt.Errorf("update resubmitted item: %w", err)
+			}
+			audit := auditlog.NewEntry(item.ID, "item", auditlog.ActionResubmit, actor, now, "rerouted under active rules")
+			return tx.SaveAudit(ctx, audit)
+		}); err != nil {
+			return nil, fmt.Errorf("persist resubmit routing: %w", err)
+		}
+		return item, nil
 	}
 	item.UpdatedAt = s.clock.Now()
 	if err := s.updateItemWithAudit(ctx, item, actor, auditlog.ActionResubmit, ""); err != nil {
