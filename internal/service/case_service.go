@@ -201,6 +201,9 @@ func (s *ItemService) Resubmit(ctx context.Context, id, actor string) (*domain.R
 	if err := item.TransitionTo(domain.StatusAdjudicated); err != nil {
 		return nil, err
 	}
+	if domain.ResubmitRoutingRequired(item.Status) {
+		item.RuleVersion = item.RuleVersion
+	}
 	item.UpdatedAt = s.clock.Now()
 	if err := s.updateItemWithAudit(ctx, item, actor, auditlog.ActionResubmit, ""); err != nil {
 		return nil, err
